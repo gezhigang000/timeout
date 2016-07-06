@@ -6,7 +6,7 @@ package guda.grape;
 public interface Command {
 
     /**
-     * 处理完成后需要将order_event表纪录删除
+     * 具体的业务处理接口
      * @param taskEvent
      * @param taskFuture
      */
