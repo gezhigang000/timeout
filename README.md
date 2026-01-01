@@ -1,37 +1,211 @@
-我们先看看业务场景：<br>
-    1）流程协作平台任务过期前需要提醒。到期前5小时提醒一次，2小时前提醒一次，30分钟前提醒一次。<br>
-    2）电商网站的订单下单以后，2小时内未付款需要关闭。<br>
-<br>
-常见的解决方案:<br>
-     1）将业务类型，执行时间存储到数据库，通过定时扫描数据库来处理<br>
-     2）针对每一个任务设置一个timer来定时执行。<br>
-<br>
-以上方案的缺点：<br>
-     1）低效，被动，难控制时间的准确度。<br>
-     2）业务如果爆发，譬如每天10w笔订单创建，设置10w个线程是不可接受的。<br>
-     3）系统重启恢复定时任务需要消耗大量资源。<br>
-当然也有优点：简单粗暴。<br>
-<br>
-nginx作为应用服务器，以高效，低资源消耗占有了很大一块市场份额。当nginx面临大量http请求，每个请求都需要超时控制的时候（后端无响应）,nginx是如何处理的呢？直接看图：<br>
-![输入图片说明](http://git.oschina.net/uploads/images/2016/0706/204518_b7304425_129280.jpeg "在这里输入图片标题")
-<br>
-重要功能点说明：<br>
-1）对需要超时处理的先做排序，最近执行的放在最上面，避免循环遍历<br>
-2）for循环中通过设置预期超时事件，到点再唤醒，减少cpu占用<br>
-2）占用线程数量最小。只需要一个线程处理所有超时事件<br>
-3）超时处理时间准确度可控制<br>
-<br>
-有了模型，很快我也也可以用java语言实现一套适用于自己业务系统的超时控制中心，先看看模型<br>
-![输入图片说明](http://git.oschina.net/uploads/images/2016/0706/204541_c3bdebcc_129280.jpeg "在这里输入图片标题")
-<br>
-核心功能：<br>
-1）维护一个超时队列，可通过TreeSet实现<br>
-2）实现注册超时事件和注销超时事件这两个接口<br>
-3）维护超时事件类型以及对应的处理业务处理器<br>
-4）主线程负责获取最近超时事件，执行业务处理器，回调执行下一个超时任务。<br>
-<br>
-有兴趣的同学可以看git上的源码：https://git.oschina.net/guda/timeout.git
-后续可优化的点：<br>
-  1）集群环境多台超时中心同时处理的问题。<br>
-  2）超时任务逻辑分组<br>
-  3）超时任务持久化，应用重启需要恢复<br>
+# Timeout
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Java](https://img.shields.io/badge/Java-8+-blue.svg)](https://openjdk.org/)
+
+[中文文档](README_CN.md)
+
+**Timeout** is a lightweight, high-performance timeout task scheduler for Java applications. Inspired by Nginx's timeout handling mechanism, it provides an efficient way to manage scheduled tasks with minimal resource consumption.
+
+## Use Cases
+
+- **Workflow Reminders** - Send reminders before task deadlines (e.g., 5 hours, 2 hours, 30 minutes before expiration)
+- **Order Management** - Auto-close unpaid orders after a timeout period (e.g., 2 hours)
+- **Session Management** - Handle session timeouts efficiently
+- **Delayed Task Execution** - Execute tasks at specific times with precision
+
+## Why Timeout?
+
+### Traditional Approaches Have Limitations
+
+| Approach | Problem |
+|----------|---------|
+| Database polling | Inefficient, passive, hard to control accuracy |
+| One timer per task | 100k orders = 100k threads (unacceptable) |
+| System restart recovery | Consumes massive resources |
+
+### Timeout's Nginx-Inspired Solution
+
+```
+┌─────────────────────────────────────────────────────┐
+│              Sorted Task Queue (TreeSet)             │
+├─────────────────────────────────────────────────────┤
+│  Task A (10:00)  →  Task B (10:05)  →  Task C (10:30) │
+└─────────────────────────────────────────────────────┘
+                         │
+                         ▼
+┌─────────────────────────────────────────────────────┐
+│              Single Daemon Thread                    │
+│  • Sleeps until next task execution time            │
+│  • Wakes up → Executes task → Sleeps again          │
+│  • Minimal CPU usage                                 │
+└─────────────────────────────────────────────────────┘
+```
+
+### Key Advantages
+
+- **Sorted Queue** - Tasks sorted by execution time, nearest first
+- **Smart Sleep** - Thread sleeps until next task, reducing CPU usage
+- **Single Thread** - Only one thread handles all timeout events
+- **Precise Timing** - Controllable timeout accuracy
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  TimeoutService                      │
+├─────────────────────────────────────────────────────┤
+│  ┌─────────────────┐    ┌─────────────────────────┐ │
+│  │   TreeSet       │    │    Command Registry     │ │
+│  │  (Sorted Tasks) │    │  (Event Type → Handler) │ │
+│  └─────────────────┘    └─────────────────────────┘ │
+├─────────────────────────────────────────────────────┤
+│                    TaskCheck                         │
+│              (Single Daemon Thread)                  │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+## Quick Start
+
+### 1. Add Dependency
+
+```xml
+<dependency>
+    <groupId>guda.grape</groupId>
+    <artifactId>timeout</artifactId>
+    <version>1.0-SNAPSHOT</version>
+</dependency>
+```
+
+### 2. Create a Command Handler
+
+```java
+public class OrderTimeoutCommand implements Command {
+
+    @Override
+    public void exec(TaskEvent taskEvent, TaskFuture taskFuture) {
+        // Your business logic here
+        String orderId = taskEvent.getBizId();
+        System.out.println("Order " + orderId + " has timed out!");
+
+        // Close the unpaid order
+        // orderService.closeOrder(orderId);
+
+        // Must call finish() to process next task
+        taskFuture.finish();
+    }
+
+    @Override
+    public String getEventType() {
+        return "ORDER_TIMEOUT";
+    }
+}
+```
+
+### 3. Register and Use
+
+```java
+// Create timeout service
+TimeoutService timeoutService = new TimeoutService();
+
+// Register command handler
+Map<String, Command> commandMap = new HashMap<>();
+commandMap.put("ORDER_TIMEOUT", new OrderTimeoutCommand());
+timeoutService.setCommandMap(commandMap);
+
+// Create a timeout task
+TaskEvent task = new TaskEvent();
+task.setEventId(1L);
+task.setBizId("ORDER_123456");
+task.setEventType("ORDER_TIMEOUT");
+task.setExecuteTime(System.currentTimeMillis() + 2 * 60 * 60 * 1000); // 2 hours later
+
+// Register the task
+timeoutService.register(task);
+
+// To cancel a task
+timeoutService.unRegister(task);
+```
+
+---
+
+## Core Components
+
+### TaskEvent
+
+Represents a timeout task with the following properties:
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `eventId` | Long | Unique task identifier |
+| `bizId` | String | Business ID (e.g., order ID) |
+| `eventType` | String | Event type for routing to handler |
+| `executeTime` | long | Execution timestamp (milliseconds) |
+
+### Command
+
+Interface for task handlers:
+
+```java
+public interface Command {
+    void exec(TaskEvent taskEvent, TaskFuture taskFuture);
+    String getEventType();
+}
+```
+
+### TimeoutService
+
+Main service providing:
+
+| Method | Description |
+|--------|-------------|
+| `register(TaskEvent)` | Register a new timeout task |
+| `unRegister(TaskEvent)` | Cancel a registered task |
+| `stop(TaskEvent)` | Stop a running task |
+| `setCommandMap(Map)` | Set command handlers |
+
+---
+
+## Project Structure
+
+```
+timeout/
+├── src/main/java/guda/grape/
+│   ├── TimeoutService.java    # Core service
+│   ├── TaskEvent.java         # Task entity
+│   ├── Command.java           # Handler interface
+│   ├── TaskFuture.java        # Callback interface
+│   └── EventTypeEnum.java     # Event type definitions
+└── src/test/java/guda/grape/
+    └── TimeOutTest.java       # Unit tests
+```
+
+---
+
+## Future Improvements
+
+- [ ] Cluster support for distributed environments
+- [ ] Task grouping by business logic
+- [ ] Task persistence for recovery after restart
+
+---
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+---
+
+## Contributing
+
+Contributions are welcome! Please feel free to submit a Pull Request.
+
+1. Fork the repository
+2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
+3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
+4. Push to the branch (`git push origin feature/AmazingFeature`)
+5. Open a Pull Request
